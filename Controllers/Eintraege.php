@@ -9,28 +9,32 @@ class Eintraege extends BaseController
 {
     use ResponseTrait;
 
-    public function getAll()
+    /*public function getAll()
     {
         $eintraegeModel = new EintraegeModel;
         //echo $eintraegeModel->getAll()[77]['vorname'];
         return $this->respond(['eintraege' => $eintraegeModel->getAll()], 200);
-    }
-
-    /*public function getBySearchTerm()
-    {
-        $eintraegeModel = new EintraegeModel;
-        $searchTerm = trim((string)$this->request->getVar('searchTerm'));
-
-        return $this->respond($eintraegeModel->getBySearchTerm($searchTerm), 200);
     }*/
 
     public function getEntries()
     {
         $eintraegeModel = new EintraegeModel;
+        $plzInput = $this->request->getVar('plz');
+        $ortInput = $this->request->getVar('ort');
+        $invalidTextFilters = [];
+        if ($plzInput !== null && !is_scalar($plzInput)) {
+            $invalidTextFilters['plz'] = 'The PLZ filter must be a string.';
+        }
+        if ($ortInput !== null && !is_scalar($ortInput)) {
+            $invalidTextFilters['ort'] = 'The Ort filter must be a string.';
+        }
+
         $postedColumnValues = array(
             "year" => trim((string)$this->request->getVar('year')),
             "month" => trim((string)$this->request->getVar('month')),
             "searchTerm" => trim((string)$this->request->getVar('searchTerm')),
+            "plz" => is_scalar($plzInput) ? trim((string)$plzInput) : '',
+            "ort" => is_scalar($ortInput) ? trim((string)$ortInput) : '',
             "optMarketingkanal" => $this->request->getVar('optMarketingkanal'),
             "optAngebotsstatus" => $this->request->getVar('optAngebotsstatus'),
             "optAuftrag" => $this->request->getVar('optAuftrag'),
@@ -41,13 +45,19 @@ class Eintraege extends BaseController
             "cursor" => trim((string)$this->request->getVar('cursor'))
         );
 
-        $max_year = $eintraegeModel->getDateRange()['max_year'];
-        $max_month_of_max_year = $eintraegeModel->getDateRange()['max_month_of_max_year'];
+        $dateRange = null;
+        if (empty($postedColumnValues['year']) || empty($postedColumnValues['month'])) {
+            $dateRange = $eintraegeModel->getDateRange();
+        }
+        $max_year = $dateRange['max_year'] ?? 'all';
+        $max_month_of_max_year = $dateRange['max_month_of_max_year'] ?? 'all';
 
         $rules = [
             'year' => ['rules' => 'permit_empty|max_length[4]'],
             'month' => ['rules' => 'permit_empty|max_length[3]'],
             'searchTerm' => ['rules' => 'permit_empty|max_length[64]'],
+            'plz' => ['rules' => 'permit_empty|max_length[64]'],
+            'ort' => ['rules' => 'permit_empty|max_length[64]'],
             'optMarketingkanal' => ['rules' => 'permit_empty'],
             'optAngebotsstatus' => ['rules' => 'permit_empty'],
             'optAuftrag' => ['rules' => 'permit_empty'],
@@ -55,13 +65,15 @@ class Eintraege extends BaseController
             'orderBy' => ['rules' => 'permit_empty'],
             'sortOrder' => ['rules' => 'permit_empty'],
             'pageSize' => ['rules' => 'permit_empty|max_length[4]'],
-            'cursor' => ['rules' => 'permit_empty|max_length[32]']
+            'cursor' => ['rules' => 'permit_empty|max_length[256]']
         ];
 
-        if ($this->validate($rules)) {
+        if ($invalidTextFilters === [] && $this->validate($rules)) {
             $year = empty($postedColumnValues['year']) ? $max_year : $postedColumnValues['year'];
             $month = empty($postedColumnValues['month']) ? $max_month_of_max_year : $postedColumnValues['month'];
             $searchTerm = empty($postedColumnValues['searchTerm']) ? '' : $postedColumnValues['searchTerm'];
+            $plz = $postedColumnValues['plz'];
+            $ort = $postedColumnValues['ort'];
             $optMarketingkanal = empty($postedColumnValues['optMarketingkanal']) ? [] : $postedColumnValues['optMarketingkanal'];
             $optAngebotsstatus = empty($postedColumnValues['optAngebotsstatus']) ? [] : $postedColumnValues['optAngebotsstatus'];
             $optAuftrag = empty($postedColumnValues['optAuftrag']) ? [] : $postedColumnValues['optAuftrag'];
@@ -70,11 +82,14 @@ class Eintraege extends BaseController
             $sortOrder = empty($postedColumnValues['sortOrder']) || ($postedColumnValues['sortOrder'] != 'asc') ? 'desc' : $postedColumnValues['sortOrder'];
             $pageSize = empty($postedColumnValues['pageSize']) ? 100 : $postedColumnValues['pageSize'];
             $cursor = $postedColumnValues['cursor'];
-            return $this->respond($eintraegeModel->getEntries($year, $month, $searchTerm, $optMarketingkanal, $optAngebotsstatus, $optAuftrag, $vermittler, $orderBy, $sortOrder, $pageSize, $cursor), 200);
+            return $this->respond($eintraegeModel->getEntries($year, $month, $searchTerm, $plz, $ort, $optMarketingkanal, $optAngebotsstatus, $optAuftrag, $vermittler, $orderBy, $sortOrder, $pageSize, $cursor), 200);
         } else {
+            $validationErrors = $invalidTextFilters !== []
+                ? $invalidTextFilters
+                : $this->validator->getErrors();
             $response = [
                 "status" => 406,
-                "error" => $this->validator->getErrors()
+                "error" => $validationErrors
             ];
             return $this->respond($response, 406);
         }
@@ -117,11 +132,11 @@ class Eintraege extends BaseController
         return $this->respond($eintraegeModel->getById($id), 200);
     }
 
-    public function getByIdDetailed($id)
+    /*public function getByIdDetailed($id)
     {
         $eintraegeModel = new EintraegeModel;
         return $this->respond(['eintrag' => $eintraegeModel->getByIdDetailed($id)], 200);
-    }
+    }*/
 
     public function getColById($id, $colName)
     {
@@ -195,7 +210,14 @@ class Eintraege extends BaseController
         }
 
         if ($this->validate($rules)) {
+            $db = db_connect();
+            $db->transBegin();
             $writePostedValuesToDB = $this->writePostedValuesToDB($postedColumnValues, $id_eintrag, $timestamp, $userId);
+            if ($db->transStatus() === false) {
+                $db->transRollback();
+                return $this->respond(['error' => 'Entry could not be updated.'], 409);
+            }
+            $db->transCommit();
             return $this->respond(['timestamp' => $timestamp, 'updated' => $writePostedValuesToDB, 'eintrag' => $eintraegeModel->getAllSingle($id_eintrag)], 200);
         } else {
             $response = [
@@ -270,11 +292,19 @@ class Eintraege extends BaseController
 
 
         if ($this->validate($rules)) {
+            $db = db_connect();
+            $db->transBegin();
             $idOfNewEntry = $eintraegeModel->addEntry($timestamp, $userId);
             if ($idOfNewEntry == "false") {
+                $db->transRollback();
                 return $this->respond('Entry could not be added.', 409);
             }
             $writePostedValuesToDB = $this->writePostedValuesToDB($postedColumnValues, $idOfNewEntry, $timestamp, $userId);
+            if ($db->transStatus() === false) {
+                $db->transRollback();
+                return $this->respond('Entry could not be added.', 409);
+            }
+            $db->transCommit();
             return $this->respond(['timestamp' => $timestamp, 'updated' => $writePostedValuesToDB, 'eintrag' => $eintraegeModel->getAllSingle($idOfNewEntry)], 200);
         } else {
             $response = [

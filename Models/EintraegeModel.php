@@ -495,7 +495,239 @@ and e.id = $id";
         return $res->getResultArray()[0];
     }
 
-    public function getEntries($year, $month, $searchTerm, $optMarketingkanal, $optAngebotsstatus, $optAuftrag, $vermittler, $orderBy, $sortOrder, $pageSize, $cursor)
+    public function getEntries($year, $month, $searchTerm, $plz, $ort, $optMarketingkanal, $optAngebotsstatus, $optAuftrag, $vermittler, $orderBy, $sortOrder, $pageSize, $cursor)
+    {
+        return $this->getEntriesFromCurrent($year, $month, $searchTerm, $plz, $ort, $optMarketingkanal, $optAngebotsstatus, $optAuftrag, $vermittler, $orderBy, $sortOrder, $pageSize, $cursor);
+    }
+
+    private function getEntriesFromCurrent($year, $month, $searchTerm, $plz, $ort, $optMarketingkanal, $optAngebotsstatus, $optAuftrag, $vermittler, $orderBy, $sortOrder, $pageSize, $cursor): array
+    {
+        $sortColumns = [
+            'id' => 'ec.id',
+            'datum' => 'ec.datum',
+            'plz' => 'ec.plz',
+            'ort' => 'ec.ort',
+        ];
+        if (!isset($sortColumns[$orderBy])) {
+            throw new \InvalidArgumentException("Unsupported entry sort column: {$orderBy}");
+        }
+        $sortOrder = strtolower((string)$sortOrder) === 'asc' ? 'ASC' : 'DESC';
+        $sortColumn = $sortColumns[$orderBy];
+        $orderSql = "{$sortColumn} {$sortOrder}, ec.id {$sortOrder}";
+        if ($orderBy === 'plz' || $orderBy === 'ort') {
+            $orderSql = "CASE WHEN {$sortColumn} IS NULL OR OCTET_LENGTH({$sortColumn}) = 0 THEN 1 ELSE 0 END ASC, "
+                . "{$sortColumn} {$sortOrder}, ec.id {$sortOrder}";
+        }
+        $pageSize = max(1, abs((int)$pageSize));
+
+        $where = ['ec.deleted = 0', 'ec.__latest_id_datum > 0'];
+        $filterParams = [];
+
+        if ($year !== 'all') {
+            $year = (int)$year;
+            if ($year < 1 || $year > 9998) {
+                $where[] = '1 = 0';
+            } elseif ($month !== 'all') {
+                $month = (int)$month;
+                if (!checkdate($month, 1, $year)) {
+                    $where[] = '1 = 0';
+                } else {
+                    $startDate = sprintf('%04d-%02d-01', $year, $month);
+                    $endDate = (new \DateTimeImmutable($startDate))->modify('+1 month')->format('Y-m-d');
+                    $where[] = 'ec.datum >= ? AND ec.datum < ?';
+                    $filterParams[] = $startDate;
+                    $filterParams[] = $endDate;
+                }
+            } else {
+                $where[] = 'ec.datum >= ? AND ec.datum < ?';
+                $filterParams[] = sprintf('%04d-01-01', $year);
+                $filterParams[] = sprintf('%04d-01-01', $year + 1);
+            }
+        }
+
+        foreach ([
+            ['marketingkanal', $optMarketingkanal],
+            ['angebotsstatus', $optAngebotsstatus],
+            ['auftrag', $optAuftrag],
+            ['vermittler', $vermittler],
+        ] as [$column, $values]) {
+            $values = is_array($values) ? array_values($values) : (empty($values) ? [] : [$values]);
+            if ($values !== []) {
+                $where[] = 'ec.`' . $column . '` IN (' . implode(',', array_fill(0, count($values), '?')) . ')';
+                $filterParams = array_merge($filterParams, $values);
+            }
+        }
+
+        foreach ([['plz', $plz], ['ort', $ort]] as [$column, $value]) {
+            $value = is_scalar($value) ? trim((string)$value) : '';
+            if ($value !== '') {
+                $where[] = "ec.`{$column}` LIKE ? ESCAPE '!'";
+                $filterParams[] = strtr($value, ['!' => '!!', '%' => '!%', '_' => '!_']) . '%';
+            }
+        }
+
+        $searchTerm = trim((string)$searchTerm);
+        if ($searchTerm !== '') {
+            $searchColumns = [
+                'anmerkung', 'nachname', 'vorname', 'email', 'telefon', 'notizVermerk',
+                'nachruf', 'bfvb', 'ort', 'plz', 'strasse_hausnr',
+            ];
+            $where[] = '(' . implode(' OR ', array_map(static fn($column) => 'ec.`' . $column . '` LIKE ?', $searchColumns)) . ')';
+            foreach ($searchColumns as $_) {
+                $filterParams[] = '%' . $searchTerm . '%';
+            }
+        }
+
+        $whereSql = ' WHERE ' . implode(' AND ', $where);
+        $cursorSql = '';
+        $cursorParams = [];
+        $cursor = trim((string)$cursor);
+
+        if ($cursor !== '') {
+            $cursorId = 0;
+            $cursorValue = null;
+            $cursorIsNull = false;
+
+            if ($orderBy === 'id') {
+                $cursorId = abs((int)$cursor);
+            } elseif (preg_match('/^n:(\d+)$/', $cursor, $parts)) {
+                $cursorId = (int)$parts[1];
+                $cursorIsNull = true;
+            } elseif (preg_match('/^v:([A-Za-z0-9_-]*):(\d+)$/', $cursor, $parts)) {
+                $cursorId = (int)$parts[2];
+                $encodedValue = strtr($parts[1], '-_', '+/');
+                $encodedValue .= str_repeat('=', (4 - strlen($encodedValue) % 4) % 4);
+                $cursorValue = base64_decode($encodedValue, true);
+                if ($cursorValue === false) {
+                    $cursorId = 0;
+                }
+            } elseif (($separator = strrpos($cursor, '|')) !== false) {
+                $cursorValue = substr($cursor, 0, $separator);
+                $cursorId = abs((int)substr($cursor, $separator + 1));
+                // Older clients represented NULL and the empty string identically.
+                $cursorIsNull = $cursorValue === '';
+            }
+
+            if ($cursorId > 0) {
+                if ($orderBy === 'id') {
+                    $cursorSql = $sortOrder === 'DESC' ? ' AND ec.id < ?' : ' AND ec.id > ?';
+                    $cursorParams[] = $cursorId;
+                } elseif (($orderBy === 'plz' || $orderBy === 'ort') && ($cursorIsNull || $cursorValue === '')) {
+                    $cursorOperator = $sortOrder === 'DESC' ? '<' : '>';
+                    $cursorSql = " AND ({$sortColumn} IS NULL OR OCTET_LENGTH({$sortColumn}) = 0)"
+                        . " AND ec.id {$cursorOperator} ?";
+                    $cursorParams[] = $cursorId;
+                } elseif ($orderBy === 'plz' || $orderBy === 'ort') {
+                    $cursorOperator = $sortOrder === 'DESC' ? '<' : '>';
+                    $cursorSql = " AND (({$sortColumn} IS NOT NULL AND OCTET_LENGTH({$sortColumn}) > 0"
+                        . " AND ({$sortColumn} {$cursorOperator} ? OR ({$sortColumn} = ? AND ec.id {$cursorOperator} ?)))"
+                        . " OR {$sortColumn} IS NULL OR OCTET_LENGTH({$sortColumn}) = 0)";
+                    array_push($cursorParams, $cursorValue, $cursorValue, $cursorId);
+                } elseif ($cursorIsNull) {
+                    $cursorSql = $sortOrder === 'DESC'
+                        ? " AND ({$sortColumn} IS NULL AND ec.id < ?)"
+                        : " AND ({$sortColumn} IS NOT NULL OR ({$sortColumn} IS NULL AND ec.id > ?))";
+                    $cursorParams[] = $cursorId;
+                } elseif ($cursorValue !== null) {
+                    if ($sortOrder === 'DESC') {
+                        $cursorSql = " AND ({$sortColumn} < ? OR {$sortColumn} IS NULL OR ({$sortColumn} = ? AND ec.id < ?))";
+                    } else {
+                        $cursorSql = " AND ({$sortColumn} > ? OR ({$sortColumn} = ? AND ec.id > ?))";
+                    }
+                    array_push($cursorParams, $cursorValue, $cursorValue, $cursorId);
+                }
+            }
+        }
+
+        $db = db_connect();
+        $countRow = $db->query(
+            'SELECT COUNT(*) AS count FROM eintraege_current ec' . $whereSql,
+            $filterParams
+        )->getRowArray();
+        $totalNumberOfRecords = (int)$countRow['count'];
+
+        $sumRows = $db->query(
+            'SELECT ansopt.id, SUM(ec.PREIS) AS summe '
+                . 'FROM eintraege_current ec'
+                . ' LEFT JOIN opt_angebotsstatus ansopt ON ansopt.id = ec.angebotsstatus'
+                . $whereSql
+                . ' GROUP BY ansopt.id ORDER BY ansopt.id',
+            $filterParams
+        )->getResultArray();
+
+        $pageSql = "WITH page_ids AS (
+            SELECT ec.id
+            FROM eintraege_current ec{$whereSql}{$cursorSql}
+            ORDER BY {$orderSql}
+            LIMIT ?
+        )
+        SELECT ec.id, ec.date_created, u.loginname AS created_by, ec.datum, ec.uhrzeitAnfrage,
+            ec.uhrzeitBeantwortung, ec.raus, ec.anmerkung, ec.kaeufer_vorh,
+            wopt.id AS marketingkanal, wopt.bezeichnung AS marketingkanal_bezeichnung,
+            ec.vermittler, mf.val AS vermittler_firma, mv.val AS vermittler_vorname,
+            mn.val AS vermittler_nachname, ec.nachname, ec.vorname, ec.ort, ec.plz,
+            ec.strasse_hausnr, ec.PREIS, ansopt.id AS angebotsstatus,
+            ansopt.bezeichnung AS angebotsstatus_bezeichnung, ec.email, ec.telefon,
+            DATE_FORMAT(ec.termin, '%Y-%m-%d %H:%i') AS termin,
+            auopt.id AS auftrag, auopt.bezeichnung AS auftrag_bezeichnung,
+            ec.notizVermerk, ec.nachruf, ec.bfvb
+        FROM page_ids pi
+        JOIN eintraege_current ec ON ec.id = pi.id
+        JOIN frontend_users u ON u.id = ec.created_by
+        LEFT JOIN opt_marketingkanal wopt ON wopt.id = ec.marketingkanal
+        LEFT JOIN opt_angebotsstatus ansopt ON ansopt.id = ec.angebotsstatus
+        LEFT JOIN opt_auftrag auopt ON auopt.id = ec.auftrag
+        LEFT JOIN (SELECT val, MAX(id) AS last_id FROM vertriebspartner_kundennr GROUP BY val) mk
+            ON mk.val = ec.vermittler
+        LEFT JOIN vertriebspartner_kundennr mkdnr ON mkdnr.id = mk.last_id
+        LEFT JOIN (SELECT id_eintrag, MAX(id) AS last_id FROM vertriebspartner_firma GROUP BY id_eintrag) l_mf
+            ON l_mf.id_eintrag = mkdnr.id_eintrag
+        LEFT JOIN vertriebspartner_firma mf ON mf.id = l_mf.last_id
+        LEFT JOIN (SELECT id_eintrag, MAX(id) AS last_id FROM vertriebspartner_vorname GROUP BY id_eintrag) l_mv
+            ON l_mv.id_eintrag = mkdnr.id_eintrag
+        LEFT JOIN vertriebspartner_vorname mv ON mv.id = l_mv.last_id
+        LEFT JOIN (SELECT id_eintrag, MAX(id) AS last_id FROM vertriebspartner_nachname GROUP BY id_eintrag) l_mn
+            ON l_mn.id_eintrag = mkdnr.id_eintrag
+        LEFT JOIN vertriebspartner_nachname mn ON mn.id = l_mn.last_id
+        ORDER BY {$orderSql}";
+        $pageRows = $db->query($pageSql, array_merge($filterParams, $cursorParams, [$pageSize + 1]))->getResultArray();
+
+        $hasMore = count($pageRows) > $pageSize;
+        if ($hasMore) {
+            array_pop($pageRows);
+        }
+
+        foreach ($pageRows as &$row) {
+            $row['weekOfYear'] = $row['datum'] === null ? null : $this->getWeekOfYear($row['datum']);
+        }
+        unset($row);
+
+        $nextCursor = null;
+        if ($hasMore && $pageRows !== []) {
+            $lastRow = $pageRows[array_key_last($pageRows)];
+            $lastId = (int)$lastRow['id'];
+            if ($orderBy === 'id') {
+                $nextCursor = (string)$lastId;
+            } else {
+                $lastValue = $lastRow[$orderBy];
+                if ($lastValue === null) {
+                    $nextCursor = 'n:' . $lastId;
+                } else {
+                    $encodedValue = rtrim(strtr(base64_encode((string)$lastValue), '+/', '-_'), '=');
+                    $nextCursor = 'v:' . $encodedValue . ':' . $lastId;
+                }
+            }
+        }
+
+        return [
+            'eintraege' => $pageRows,
+            'next_cursor' => $nextCursor,
+            'total_number_of_records' => $totalNumberOfRecords,
+            'summen' => $sumRows,
+        ];
+    }
+
+    private function getEntriesLegacy($year, $month, $searchTerm, $optMarketingkanal, $optAngebotsstatus, $optAuftrag, $vermittler, $orderBy, $sortOrder, $pageSize, $cursor)
     {
         $searchTerm = trim($searchTerm);
         $next_cursor = null;
@@ -533,8 +765,56 @@ and e.id = $id";
                     $cursor = 0;
                 }
                 break;
-            /*case 'nachname':
-                break;*/
+            case 'plz':
+                $querypart_orderBy_sortOrder = " ORDER BY plz.val $sortOrder , e.id $sortOrder ";
+                if (!empty($cursor)) {
+                    $cursorParts = explode("|", $cursor);
+                    $cursorPlz = $cursorParts[0];
+                    $cursorId = abs((int)$cursorParts[1]);
+                    if ($sortOrder == 'desc') {
+                        if ($cursorPlz == "") {
+                            $querypart_cursor = " and (ep.val is null and e.id < $cursorId) ";
+                        }
+                        else  {
+                            $querypart_cursor = " and ( (ep.val < \"$cursorPlz\" or ep.val is null) OR ((ep.val <= \"$cursorPlz\" or ep.val is null) and e.id < $cursorId) ) ";
+                        }
+                    } else if ($sortOrder == 'asc') {
+                        if ($cursorPlz == "") {
+                            $querypart_cursor = " and ( (ep.val is not null) OR (ep.val is null and e.id > $cursorId) ) ";
+                        }
+                        else {
+                            $querypart_cursor = " and ( (ep.val > \"$cursorPlz\") OR (ep.val >= \"$cursorPlz\" and e.id > $cursorId) ) ";
+                        }
+                    }
+                } else {
+                    $cursor = 0;
+                }
+                break;
+            case 'ort':
+                $querypart_orderBy_sortOrder = " ORDER BY ort.val $sortOrder , e.id $sortOrder ";
+                if (!empty($cursor)) {
+                    $cursorParts = explode("|", $cursor);
+                    $cursorOrt = $cursorParts[0];
+                    $cursorId = abs((int)$cursorParts[1]);
+                    if ($sortOrder == 'desc') {
+                        if ($cursorOrt == "") {
+                            $querypart_cursor = " and (eo.val is null and e.id < $cursorId) ";
+                        }
+                        else  {
+                            $querypart_cursor = " and ( (eo.val < \"$cursorOrt\" or eo.val is null) OR ((eo.val <= \"$cursorOrt\" or eo.val is null) and e.id < $cursorId) ) ";
+                        }
+                    } else if ($sortOrder == 'asc') {
+                        if ($cursorOrt == "") {
+                            $querypart_cursor = " and ( (eo.val is not null) OR (eo.val is null and e.id > $cursorId) ) ";
+                        }
+                        else {
+                            $querypart_cursor = " and ( (eo.val > \"$cursorOrt\") OR (eo.val >= \"$cursorOrt\" and e.id > $cursorId) ) ";
+                        }
+                    }
+                } else {
+                    $cursor = 0;
+                }
+                break;
             default:
                 exit("orderBy $orderBy not supported");
                 break;
@@ -586,7 +866,9 @@ and e.id = $id";
              latest_marketingkanal AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_marketingkanal GROUP BY id_eintrag),
              latest_angebotsstatus AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_angebotsstatus GROUP BY id_eintrag),
              latest_auftrag AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_auftrag GROUP BY id_eintrag),
-             latest_vermittler AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_vermittler GROUP BY id_eintrag),             
+             latest_vermittler AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_vermittler GROUP BY id_eintrag),
+             latest_plz AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_plz GROUP BY id_eintrag),             
+             latest_ort AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_ort GROUP BY id_eintrag),             
              filtered_eintraege AS (
                SELECT e.id
                FROM eintraege e
@@ -601,6 +883,10 @@ and e.id = $id";
                LEFT JOIN eintraege_auftrag a ON a.id = la.lastId
                LEFT JOIN latest_vermittler lf ON lf.id_eintrag = e.id
                LEFT JOIN eintraege_vermittler efe ON efe.id = lf.lastId
+               LEFT JOIN latest_plz lp ON lp.id_eintrag = e.id
+               LEFT JOIN eintraege_plz ep ON ep.id = lp.lastId
+               LEFT JOIN latest_ort lo ON lo.id_eintrag = e.id
+               LEFT JOIN eintraege_ort eo ON eo.id = lo.lastId
                WHERE e.deleted = 0
                $querypart_marketingkanal
                $querypart_angebotsstatus
@@ -613,7 +899,9 @@ and e.id = $id";
              latest_marketingkanal AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_marketingkanal GROUP BY id_eintrag),
              latest_angebotsstatus AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_angebotsstatus GROUP BY id_eintrag),
              latest_auftrag AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_auftrag GROUP BY id_eintrag),
-             latest_vermittler AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_vermittler GROUP BY id_eintrag),             
+             latest_vermittler AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_vermittler GROUP BY id_eintrag),
+             latest_plz AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_plz GROUP BY id_eintrag),             
+             latest_ort AS (SELECT id_eintrag, MAX(id) as lastId FROM eintraege_ort GROUP BY id_eintrag),             
              filtered_eintraege AS (
                SELECT e.id
                FROM eintraege e
@@ -711,11 +999,18 @@ and e.id = $id";
         ";
 
         $sql_total_number_of_records = $sql_common_cte_without_querypart_cursor . "
-        SELECT COUNT(e.id) AS count, MIN(e.id) AS min_id, MAX(e.id) AS max_id, MIN(d.val) AS min_datum, MAX(d.val) AS max_datum
+        SELECT COUNT(e.id) AS count, MIN(e.id) AS min_id, MAX(e.id) AS max_id, 
+        MIN(d.val) AS min_datum, MAX(d.val) AS max_datum, 
+        MIN(p.val) AS min_plz, MAX(p.val) AS max_plz, 
+        MIN(o.val) AS min_ort, MAX(o.val) AS max_ort
         FROM filtered_eintraege fe
         JOIN eintraege e ON e.id = fe.id
         LEFT JOIN latest_datum l_d ON l_d.id_eintrag = e.id
         LEFT JOIN eintraege_datum d ON d.id = l_d.lastId
+        LEFT JOIN latest_plz l_p ON l_p.id_eintrag = e.id
+        LEFT JOIN eintraege_plz p ON p.id = l_p.lastId
+        LEFT JOIN latest_ort l_o ON l_o.id_eintrag = e.id
+        LEFT JOIN eintraege_ort o ON o.id = l_o.lastId
         ";
 
         $sql_summen = $sql_common_cte_without_querypart_cursor . "
@@ -734,11 +1029,16 @@ and e.id = $id";
         $db = db_connect();
         $res = $db->query($sql, array_merge($params_filter, $searchParams, [$pageSize]));
         $res_count = $db->query($sql_total_number_of_records, $params_filter);
-        $total_number_of_records = (int)$res_count->getResultArray()[0]['count'];
-        $min_id = (int)$res_count->getResultArray()[0]['min_id'];
-        $max_id = (int)$res_count->getResultArray()[0]['max_id'];
-        $min_datum = $res_count->getResultArray()[0]['min_datum'];
-        $max_datum = $res_count->getResultArray()[0]['max_datum'];
+        $countRow = $res_count->getRowArray();
+        $total_number_of_records = (int)$countRow['count'];
+        $min_id = (int)$countRow['min_id'];
+        $max_id = (int)$countRow['max_id'];
+        $min_datum = $countRow['min_datum'];
+        $max_datum = $countRow['max_datum'];
+        $min_plz = $countRow['min_plz'];
+        $max_plz = $countRow['max_plz'];
+        $min_ort = $countRow['min_ort'];
+        $max_ort = $countRow['max_ort'];
         $res_summen = $db->query($sql_summen, $params_filter);
 
         $result_array = $res->getResultArray();
@@ -750,9 +1050,13 @@ and e.id = $id";
         if ($numberOfResults > 0) {
             $idOfLastElement = (int)$result_array[$numberOfResults - 1]['id'];
             $datumOfLastElement = $result_array[$numberOfResults - 1]['datum'];
+            $plzOfLastElement = $result_array[$numberOfResults - 1]['plz'];
+            $ortOfLastElement = $result_array[$numberOfResults - 1]['ort'];
         } else {
             $idOfLastElement = 0;
             $datumOfLastElement = "";
+            $plzOfLastElement = "";
+            $ortOfLastElement = "";
         }
 
 
@@ -792,6 +1096,46 @@ and e.id = $id";
                             break;
                     }
                     break;
+                case 'plz':
+                    switch ($sortOrder) {
+                        case 'desc':
+                            if ($plzOfLastElement == $min_plz && $numberOfResults < $pageSize) {
+                                $next_cursor = null;
+                            } else {
+                                $next_cursor = $plzOfLastElement . "|" . $idOfLastElement;
+                            }
+                            break;
+                        case 'asc':
+                            if ($plzOfLastElement == $max_plz && $numberOfResults < $pageSize) {
+                                $next_cursor = null;
+                            } else {
+                                $next_cursor = $plzOfLastElement . "|" . $idOfLastElement;
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
+                case 'ort':
+                    switch ($sortOrder) {
+                        case 'desc':
+                            if ($ortOfLastElement == $min_ort && $numberOfResults < $pageSize) {
+                                $next_cursor = null;
+                            } else {
+                                $next_cursor = $ortOfLastElement . "|" . $idOfLastElement;
+                            }
+                            break;
+                        case 'asc':
+                            if ($ortOfLastElement == $max_ort && $numberOfResults < $pageSize) {
+                                $next_cursor = null;
+                            } else {
+                                $next_cursor = $ortOfLastElement . "|" . $idOfLastElement;
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
                 default:
                     break;
             }
@@ -804,225 +1148,6 @@ and e.id = $id";
             'summen' => $res_summen->getResultArray(),
         ];
     }
-
-    /*public function getBySearchTerm($searchTerm)
-    {
-        $sql = "select e.id, e.date_created, frontend_users.loginname as created_by,
-e_datum_latest.val as datum,
-e_uhrzeitAnfrage_latest.val as uhrzeitAnfrage,
-e_uhrzeitBeantwortung_latest.val as uhrzeitBeantwortung,
-e_raus_latest.val as raus,
-e_anmerkung_latest.val as anmerkung,
-e_marketingkanal_latest.bezeichnung as marketingkanal,
-e_vermittler_latest.val as vermittler,
-e_nachname_latest.val as nachname,
-e_vorname_latest.val as vorname,
-e_ort_latest.val as ort,
-e_plz_latest.val as plz,
-e_strasse_hausnr_latest.val as strasse_hausnr,
-e_PREIS_latest.val as PREIS,
-e_email_latest.val as email,
-e_telefon_latest.val as telefon,
-DATE_FORMAT(e_termin_latest.val, '%Y-%m-%d %H:%i') AS termin,
-e_auftrag_latest.bezeichnung as auftrag,
-e_notizVermerk_latest.val as notizVermerk,
-e_nachruf_latest.val as nachruf,
-e_bfvb_latest.val as bfvb,
-e_angebotsstatus_latest.id as angebotsstatus,
-e_angebotsstatus_latest.bezeichnung as angebotsstatus_bezeichnung
-from (eintraege e
-join frontend_users on frontend_users.id = e.created_by
-LEFT join (
-SELECT ed.id_eintrag, ed.val, ed.date_created, ed.created_by  FROM eintraege_datum ed
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_datum sq
-    GROUP BY sq.id_eintrag) latest
-ON ed.id = latest.lastId
-) e_datum_latest on e.id = e_datum_latest.id_eintrag
-LEFT join (
-SELECT ek.id_eintrag, ek.val, ek.date_created, ek.created_by  FROM eintraege_uhrzeitAnfrage ek
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_uhrzeitAnfrage sq
-    GROUP BY sq.id_eintrag) latest
-ON ek.id = latest.lastId
-) e_uhrzeitAnfrage_latest on e.id = e_uhrzeitAnfrage_latest.id_eintrag
-LEFT join (
-SELECT et.id_eintrag, et.val, et.date_created, et.created_by  FROM eintraege_uhrzeitBeantwortung et
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_uhrzeitBeantwortung sq
-    GROUP BY sq.id_eintrag) latest
-ON et.id = latest.lastId
-) e_uhrzeitBeantwortung_latest on e.id = e_uhrzeitBeantwortung_latest.id_eintrag
-LEFT join (
-SELECT er.id_eintrag, er.val, er.date_created, er.created_by  FROM eintraege_raus er
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_raus sq
-    GROUP BY sq.id_eintrag) latest
-ON er.id = latest.lastId
-) e_raus_latest on e.id = e_raus_latest.id_eintrag
-LEFT join (
-SELECT ea.id_eintrag, ea.val, ea.date_created, ea.created_by  FROM eintraege_anmerkung ea
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_anmerkung sq
-    GROUP BY sq.id_eintrag) latest
-ON ea.id = latest.lastId
-) e_anmerkung_latest on e.id = e_anmerkung_latest.id_eintrag
-LEFT join (
-SELECT ew.id_eintrag, owzt.bezeichnung , ew.date_created, ew.created_by FROM eintraege_marketingkanal ew
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_marketingkanal sq
-    GROUP BY sq.id_eintrag) latest
-ON ew.id = latest.lastId
-JOIN opt_marketingkanal owzt
-ON ew.val = owzt.id
-) e_marketingkanal_latest on e.id = e_marketingkanal_latest.id_eintrag
-LEFT join (
-SELECT ef.id_eintrag, ef.val, ef.date_created, ef.created_by  FROM eintraege_vermittler ef
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_vermittler sq
-    GROUP BY sq.id_eintrag) latest
-ON ef.id = latest.lastId
-) e_vermittler_latest on e.id = e_vermittler_latest.id_eintrag
-LEFT join (
-SELECT en.id_eintrag, en.val, en.date_created, en.created_by  FROM eintraege_nachname en
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_nachname sq
-    GROUP BY sq.id_eintrag) latest
-ON en.id = latest.lastId
-) e_nachname_latest on e.id = e_nachname_latest.id_eintrag
-LEFT join (
-SELECT ev.id_eintrag, ev.val, ev.date_created, ev.created_by  FROM eintraege_vorname ev
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_vorname sq
-    GROUP BY sq.id_eintrag) latest
-ON ev.id = latest.lastId
-) e_vorname_latest on e.id = e_vorname_latest.id_eintrag
-LEFT join (
-SELECT ev.id_eintrag, ev.val, ev.date_created, ev.created_by  FROM eintraege_ort ev
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_ort sq
-    GROUP BY sq.id_eintrag) latest
-ON ev.id = latest.lastId
-) e_ort_latest on e.id = e_ort_latest.id_eintrag
-LEFT join (
-SELECT ev.id_eintrag, ev.val, ev.date_created, ev.created_by  FROM eintraege_plz ev
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_plz sq
-    GROUP BY sq.id_eintrag) latest
-ON ev.id = latest.lastId
-) e_plz_latest on e.id = e_plz_latest.id_eintrag
-LEFT join (
-SELECT ev.id_eintrag, ev.val, ev.date_created, ev.created_by  FROM eintraege_strasse_hausnr ev
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_strasse_hausnr sq
-    GROUP BY sq.id_eintrag) latest
-ON ev.id = latest.lastId
-) e_strasse_hausnr_latest on e.id = e_strasse_hausnr_latest.id_eintrag
-LEFT join (
-SELECT ep.id_eintrag, ep.val, ep.date_created, ep.created_by  FROM eintraege_PREIS ep
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_PREIS sq
-    GROUP BY sq.id_eintrag) latest
-ON ep.id = latest.lastId
-) e_PREIS_latest on e.id = e_PREIS_latest.id_eintrag
-LEFT join (
-SELECT ee.id_eintrag, ee.val, ee.date_created, ee.created_by  FROM eintraege_email ee
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_email sq
-    GROUP BY sq.id_eintrag) latest
-ON ee.id = latest.lastId
-) e_email_latest on e.id = e_email_latest.id_eintrag
-LEFT join (
-SELECT et.id_eintrag, et.val, et.date_created, et.created_by  FROM eintraege_telefon et
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_telefon sq
-    GROUP BY sq.id_eintrag) latest
-ON et.id = latest.lastId
-) e_telefon_latest on e.id = e_telefon_latest.id_eintrag
-LEFT join (
-SELECT et.id_eintrag, et.val, et.date_created, et.created_by  FROM eintraege_termin et
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_termin sq
-    GROUP BY sq.id_eintrag) latest
-ON et.id = latest.lastId
-) e_termin_latest on e.id = e_termin_latest.id_eintrag
-LEFT join (
-SELECT ea.id_eintrag, oa.bezeichnung , ea.date_created, ea.created_by FROM eintraege_auftrag ea
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_auftrag sq
-    GROUP BY sq.id_eintrag) latest
-ON ea.id = latest.lastId
-JOIN opt_auftrag oa
-ON ea.val = oa.id
-) e_auftrag_latest on e.id = e_auftrag_latest.id_eintrag
-LEFT join (
-SELECT en.id_eintrag, en.val, en.date_created, en.created_by  FROM eintraege_notizVermerk en
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_notizVermerk sq
-    GROUP BY sq.id_eintrag) latest
-ON en.id = latest.lastId
-) e_notizVermerk_latest on e.id = e_notizVermerk_latest.id_eintrag
-LEFT join (
-SELECT en.id_eintrag, en.val, en.date_created, en.created_by  FROM eintraege_nachruf en
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_nachruf sq
-    GROUP BY sq.id_eintrag) latest
-ON en.id = latest.lastId
-) e_nachruf_latest on e.id = e_nachruf_latest.id_eintrag
-LEFT join (
-SELECT eb.id_eintrag, eb.val, eb.date_created, eb.created_by  FROM eintraege_bfvb eb
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_bfvb sq
-    GROUP BY sq.id_eintrag) latest
-ON eb.id = latest.lastId
-) e_bfvb_latest on e.id = e_bfvb_latest.id_eintrag
-LEFT join (
-SELECT ea.id_eintrag, ans.bezeichnung, ans.id, ea.date_created, ea.created_by FROM eintraege_angebotsstatus ea
-JOIN (
-SELECT sq.id_eintrag, MAX(sq.id) AS lastId
-    FROM eintraege_angebotsstatus sq
-    GROUP BY sq.id_eintrag) latest
-ON ea.id = latest.lastId
-JOIN opt_angebotsstatus ans
-ON ea.val = ans.id
-) e_angebotsstatus_latest on e.id = e_angebotsstatus_latest.id_eintrag)
-where e.deleted = 0
-and (e_anmerkung_latest.val like ? OR
-e_nachname_latest.val like ? OR
-e_vorname_latest.val like ? OR
-e_email_latest.val like ? OR
-e_telefon_latest.val like ? OR
-e_notizVermerk_latest.val like ? OR
-e_nachruf_latest.val like ? OR
-e_bfvb_latest.val like ?)
-order by e.id desc";
-
-        $db = db_connect();
-        $res = $db->query($sql, array("%" . $searchTerm . "%", "%" . $searchTerm . "%", "%" . $searchTerm . "%", "%" . $searchTerm . "%", "%" . $searchTerm . "%", "%" . $searchTerm . "%", "%" . $searchTerm . "%", "%" . $searchTerm . "%"));
-        $result_array = $res->getResultArray();
-
-        return ['searchResult' => $result_array];
-    }*/
 
     public function getOptionsAngebotsstatus()
     {
@@ -1694,7 +1819,7 @@ join frontend_users on frontend_users.id = u.created_by) as jo
         ]);
     }
 
-    public function getByIdDetailed($id)
+    /*public function getByIdDetailed($id)
     {
         $id = (int)$id;
         $sql_select_row = "select e.id, e.date_created, e.created_by,
@@ -2066,7 +2191,7 @@ order by date_created desc limit 1";
         $res_row_first_entry["last_changed_column"] = $res_latest_changes->getResultArray()[0]["table_name"];
 
         return $res_row_first_entry;
-    }
+    }*/
 
     public function editEintag($table, $id_eintrag, $newValue, $timestamp, $userId)
     {
@@ -3588,6 +3713,38 @@ order by YEAR(all_entries.datum), MONTH(all_entries.datum), all_entries.id_angeb
     }
 
     public function getDateRange(): array
+    {
+        $db = db_connect();
+        $years = $db->query(
+            'SELECT MIN(YEAR(datum)) AS min_year, MAX(YEAR(datum)) AS max_year '
+                . 'FROM eintraege_current WHERE deleted = 0 AND datum IS NOT NULL'
+        )->getRowArray();
+
+        if ($years['min_year'] === null || $years['max_year'] === null) {
+            return [
+                'min_year' => 0,
+                'max_year' => 0,
+                'min_month_of_min_year' => 0,
+                'max_month_of_max_year' => 0,
+            ];
+        }
+
+        $months = $db->query(
+            'SELECT '
+                . '(SELECT MIN(MONTH(datum)) FROM eintraege_current WHERE deleted = 0 AND YEAR(datum) = ?) AS min_month, '
+                . '(SELECT MAX(MONTH(datum)) FROM eintraege_current WHERE deleted = 0 AND YEAR(datum) = ?) AS max_month',
+            [(int)$years['min_year'], (int)$years['max_year']]
+        )->getRowArray();
+
+        return [
+            'min_year' => (int)$years['min_year'],
+            'max_year' => (int)$years['max_year'],
+            'min_month_of_min_year' => (int)$months['min_month'],
+            'max_month_of_max_year' => (int)$months['max_month'],
+        ];
+    }
+
+    private function getDateRangeLegacy(): array
     {
         $sql_max_year = "select MAX(YEAR(e_datum_latest.val)) as max_year
 from (eintraege e 
