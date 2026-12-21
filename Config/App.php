@@ -57,7 +57,8 @@ class App extends BaseConfig
      * 'QUERY_STRING': Uses $_SERVER['QUERY_STRING']
      *    'PATH_INFO': Uses $_SERVER['PATH_INFO']
      *
-     * WARNING: If you set this to 'PATH_INFO', URIs will always be URL-decoded!
+     * WARNING: PATH_INFO is usually URL-decoded by the web server before PHP
+     * receives it. CodeIgniter treats any remaining percent signs as literal.
      */
     public string $uriProtocol = 'REQUEST_URI';
 
@@ -182,7 +183,10 @@ class App extends BaseConfig
      *
      * @var array<string, string>
      */
-    public array $proxyIPs = [];
+    //public array $proxyIPs = [];
+    public array $proxyIPs = [
+        '172.18.0.15' => 'X-Forwarded-For',
+    ];
 
     /**
      * --------------------------------------------------------------------------

@@ -15,7 +15,7 @@ class Format extends BaseConfig
      *
      * When you perform content negotiation with the request, these are the
      * available formats that your application supports. This is currently
-     * only used with the Eintraege\ResponseTrait. A valid Formatter must exist
+     * only used with the API\ResponseTrait. A valid Formatter must exist
      * for the specified format.
      *
      * These formats are only checked when the data passed to the respond()
@@ -61,4 +61,13 @@ class Format extends BaseConfig
         'application/xml'  => 0,
         'text/xml'         => 0,
     ];
+
+    /**
+     * --------------------------------------------------------------------------
+     * Maximum depth for JSON encoding.
+     * --------------------------------------------------------------------------
+     *
+     * This value determines how deep the JSON encoder will traverse nested structures.
+     */
+    public int $jsonEncodeDepth = 512;
 }
